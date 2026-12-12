@@ -111,7 +111,11 @@ async function getMeta(args) {
 // The watch page lists every server as <li data-embed-url="..."><strong>Name</strong></li>.
 // Each host gets its own extractor; unknown hosts fall back to the generic one.
 // ---------------------------------------------------------------------------
-const DEADLINE_MS = 8000;
+// DEBUG adds fake "DEBUG" entries to the sources list that report what each step did.
+// Set it to false once everything works.
+const DEBUG = true;
+const DEADLINE_MS = 12000;
+const SERVER_MS = 10000;
 const MEDIA_RE = /\.(m3u8|mpd|mp4|webm|mkv)(?:[?#]|$)/i;
 
 function unescapeUrl(u) {
@@ -267,13 +271,16 @@ const EXTRACTORS = [
   [/uqload/i, extractUqload],
   [/voe\./i, extractVoe]
 ];
-async function extractServer(embed, out) {
+async function extractServer(embed, out, note) {
   const host = hostOf(embed.url);
   const hit = EXTRACTORS.find(e => e[0].test(host));
+  const t0 = Date.now();
+  let err = '';
   try {
     await withTimeout(hit ? hit[1](embed.url, embed.label, out)
-      : extractGeneric(embed.url, embed.label, out, 0), 7000);
-  } catch (_) { /* a dead server must not break the others */ }
+      : extractGeneric(embed.url, embed.label, out, 0), SERVER_MS);
+  } catch (e) { err = ' ERR ' + (e && e.message ? e.message : e); }
+  note(embed.label + ' (' + host + '): ' + out.length + ' found, ' + (Date.now() - t0) + 'ms' + err);
 }
 
 function collectEmbeds(html, pageUrl) {
@@ -316,10 +323,11 @@ function pickMatch(metas, wanted) {
   return scored.length ? scored[0].m : null;
 }
 
-async function getStreams(id, mediaType, season, episode, query) {
-  if (mediaType !== 'movie') return [];
-  const q = query || {};
-  let movieUrl = q.ownId ? absolute(q.ownId, BASE) : '';
+async function findStreams(id, mediaType, q, note) {
+  if (mediaType !== 'movie') { note('skipped: mediaType=' + mediaType); return []; }
+  // A watch-page link as the id also works (handy for testing in any scraper tester).
+  const idUrl = /^https?:\/\//i.test(String(id || '')) ? String(id) : '';
+  let movieUrl = q.ownId ? absolute(q.ownId, BASE) : idUrl;
   if (!movieUrl || !/watch\.php\?vid=/i.test(movieUrl)) {
     movieUrl = '';
     const terms = [q.title, q.originalTitle].concat(q.titles || []).filter(Boolean)
@@ -330,17 +338,29 @@ async function getStreams(id, mediaType, season, episode, query) {
       if (hit) { movieUrl = hit.id; break; }
     }
   }
-  if (!movieUrl) return [];
+  if (!movieUrl) { note('no movie page found (ownId=' + q.ownId + ', title=' + q.title + ')'); return []; }
+  note('movie page: ' + movieUrl);
   let html;
-  try { html = await getText(movieUrl); } catch (_) { return []; }
+  try { html = await getText(movieUrl); } catch (e) { note('page fetch failed: ' + e.message); return []; }
   const embeds = collectEmbeds(html, movieUrl);
+  note('page ' + html.length + ' chars, servers: ' + embeds.map(e => e.label).join(', '));
   // Ask every server at once; keep the site's own order so the list (and watch parties) stay steady.
   const perServer = embeds.map(() => []);
-  const work = Promise.all(embeds.map((e, i) => extractServer(e, perServer[i])));
+  const work = Promise.all(embeds.map((e, i) => extractServer(e, perServer[i], note)));
   // Don't let one slow server hold back the rest: return what is ready after the deadline.
   await Promise.race([work, new Promise(res => setTimeout(res, DEADLINE_MS))]);
   const streams = [];
-  perServer.forEach(list => list.slice(0, 3).forEach(s => streams.push(s)));
+  perServer.forEach(list => list.slice(0, 3).forEach(st => streams.push(st)));
   return streams;
+}
+async function getStreams(id, mediaType, season, episode, query) {
+  const dbg = [];
+  const note = (msg) => {
+    if (DEBUG) dbg.push({ name: 'DEBUG', title: msg, quality: 'debug', url: 'https://debug.invalid/' + dbg.length });
+  };
+  let streams = [];
+  try { streams = await findStreams(id, mediaType, query || {}, note); }
+  catch (e) { note('ERROR ' + (e && e.message ? e.message : e)); }
+  return streams.concat(dbg);
 }
 module.exports = { getStreams, getCatalog, getMeta };
