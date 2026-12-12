@@ -1,44 +1,17 @@
 {
   "name": "Drama Cafe",
-  "version": "1.1.0",
+  "version": "1.0.0",
+  "description": "Arabic and foreign movies from Drama Cafe, all servers.",
   "scrapers": [
     {
       "id": "dramacafe",
       "name": "Drama Cafe",
-      "description": "Arabic and foreign movies from Drama Cafe, with all of its servers.",
-      "version": "1.1.0",
+      "description": "Movies from Drama Cafe (1vid, Vidmoly, Voe, Mixdrop, Uqload, Mp4upload and more).",
+      "version": "1.0.0",
       "filename": "providers/dramacafe.js",
-      "supportedTypes": [
-        "movie"
-      ],
+      "supportedTypes": ["movie"],
       "enabled": true,
-      "contentLanguage": [
-        "ar",
-        "en"
-      ],
-      "resources": [
-        "stream",
-        "catalog",
-        "meta"
-      ],
-      "catalogs": [
-        {
-          "id": "latest",
-          "name": "Latest movies",
-          "type": "movie"
-        },
-        {
-          "id": "search",
-          "name": "Search movies",
-          "type": "movie",
-          "extra": [
-            {
-              "name": "search",
-              "isRequired": true
-            }
-          ]
-        }
-      ]
+      "contentLanguage": ["ar", "en"]
     }
   ]
 }
