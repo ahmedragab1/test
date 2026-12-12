@@ -1,12 +1,12 @@
 {
   "name": "Drama Cafe",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "scrapers": [
     {
       "id": "dramacafe",
       "name": "Drama Cafe",
-      "description": "Arabic and foreign movies from Drama Cafe.",
-      "version": "1.0.0",
+      "description": "Arabic and foreign movies from Drama Cafe, with all of its servers.",
+      "version": "1.1.0",
       "filename": "providers/dramacafe.js",
       "supportedTypes": [
         "movie"
