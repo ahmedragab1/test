@@ -1,0 +1,44 @@
+{
+  "name": "Drama Cafe",
+  "version": "1.0.0",
+  "scrapers": [
+    {
+      "id": "dramacafe",
+      "name": "Drama Cafe",
+      "description": "Arabic and foreign movies from Drama Cafe.",
+      "version": "1.0.0",
+      "filename": "providers/dramacafe.js",
+      "supportedTypes": [
+        "movie"
+      ],
+      "enabled": true,
+      "contentLanguage": [
+        "ar",
+        "en"
+      ],
+      "resources": [
+        "stream",
+        "catalog",
+        "meta"
+      ],
+      "catalogs": [
+        {
+          "id": "latest",
+          "name": "Latest movies",
+          "type": "movie"
+        },
+        {
+          "id": "search",
+          "name": "Search movies",
+          "type": "movie",
+          "extra": [
+            {
+              "name": "search",
+              "isRequired": true
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
