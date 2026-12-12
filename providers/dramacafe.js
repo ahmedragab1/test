@@ -1,205 +1,473 @@
-// Drama Cafe scraper for VyseTV scraper-list format.
-// Supports movie catalogs, metadata and playback links from Drama Cafe -> 1vid embeds.
+// DramaCafe scraper for VyseTV (scraper-list / CommonJS format).
+// Supports movie search, movie catalogs/details, all watch mirrors, and direct media extraction.
+// Site: https://ddramacafe-tv.icu/
+
 const cheerio = require('cheerio-without-node-native');
 
 const BASE = 'https://ddramacafe-tv.icu';
-const UA = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
-const HEADERS = { 'User-Agent': UA, 'Referer': BASE + '/' };
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const HEADERS = {
+  'User-Agent': UA,
+  'Accept-Language': 'ar,en-US;q=0.9,en;q=0.8',
+  'Referer': BASE + '/',
+};
+const PAGE_SIZE = 24;
 
 function absolute(url, base) {
+  if (!url) return '';
   try { return new URL(url, base || BASE).href; } catch (_) { return ''; }
 }
-function clean(s) {
-  return String(s || '').replace(/<[^>]*>/g, ' ').replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&').replace(/&#039;|&apos;/gi, "'")
-    .replace(/&quot;/gi, '"').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
-    .replace(/\s+/g, ' ').trim();
-}
-function movieTitle(s) {
-  return clean(s).replace(/^(مشاهدة|تحميل)\s*/,'').trim();
-}
-function isMovieTitle(s) {
-  return /فيلم|movie/i.test(s || '');
-}
-async function getText(url, referer) {
-  const r = await fetch(url, { headers: { ...HEADERS, Referer: referer || BASE + '/' } });
-  if (!r.ok) throw new Error('HTTP ' + r.status + ' for ' + url);
-  return await r.text();
-}
-function extractCards(html, pageUrl) {
-  const $ = cheerio.load(html);
-  const found = [];
-  const seen = {};
-  $('a[href*="watch.php?vid="], a[href*="/watch/"]').each((_, el) => {
-    const a = $(el), href = absolute(a.attr('href'), pageUrl);
-    let title = movieTitle(a.attr('title') || a.text());
-    if (!href || !title || !isMovieTitle(title) || seen[href]) return;
-    seen[href] = true;
-    let box = a;
-    for (let i = 0; i < 4; i++) {
-      if (box.parent().length) box = box.parent();
-    }
-    const img = a.find('img').first().attr('src') || box.find('img').first().attr('src') ||
-      a.attr('data-src') || box.find('[data-src]').first().attr('data-src');
-    const poster = absolute(img, pageUrl);
-    const year = (title.match(/\b(19|20)\d{2}\b/) || [])[0];
-    found.push({ id: href, type: 'movie', name: title, poster: poster || undefined,
-      releaseInfo: year || undefined });
-  });
-  return found;
-}
-function pageNumber(args) {
-  return Math.max(1, Number(args.page || args.pageToken) || 1);
-}
-async function getCatalog(args) {
-  const page = pageNumber(args);
-  let url = BASE + '/';
-  if (args.catalogId === 'search' || args.search || args.query) {
-    const q = String(args.search || args.query || '').trim();
-    if (!q) return { metas: [] };
-    // The site's search endpoint varies; try its common PHP and query-string forms.
-    const candidates = [
-      BASE + '/search.php?search=' + encodeURIComponent(q),
-      BASE + '/?s=' + encodeURIComponent(q),
-      BASE + '/search.php?q=' + encodeURIComponent(q)
-    ];
-    let html = '';
-    for (const candidate of candidates) {
-      try {
-        const body = await getText(candidate);
-        if (/watch\.php\?vid=/.test(body)) { html = body; url = candidate; break; }
-      } catch (_) {}
-    }
-    if (!html) {
-      const home = await getText(BASE + '/');
-      return { metas: extractCards(home, BASE + '/').filter(x =>
-        x.name.toLowerCase().includes(q.toLowerCase())).slice(0, 40) };
-    }
-    return { metas: extractCards(html, url).slice(0, 40) };
-  }
-  // Home exposes a dedicated "جديد الأفلام" section; extract movie links from it.
-  const html = await getText(BASE + '/');
-  let items = extractCards(html, BASE + '/');
-  // If the site exposes more than one home section, keep only movie entries.
-  items = items.filter(x => isMovieTitle(x.name));
-  const start = (page - 1) * 30;
-  const batch = items.slice(start, start + 30);
-  return { metas: batch, nextPageToken: start + 30 < items.length ? String(page + 1) : null };
-}
-async function getMeta(args) {
-  const url = absolute(String(args.id || ''), BASE);
-  if (!url || !/ddramacafe-tv\.icu/.test(url)) return { meta: null };
-  const html = await getText(url);
-  const $ = cheerio.load(html);
-  const title = clean($('meta[property="og:title"]').attr('content') ||
-    $('h1').first().text() || $('title').text());
-  const description = clean($('meta[property="og:description"]').attr('content') ||
-    $('meta[name="description"]').attr('content') ||
-    $('h1').filter((_, e) => /قصة فيلم/.test($(e).text())).next().text());
-  const poster = absolute($('meta[property="og:image"]').attr('content') ||
-    $('meta[name="twitter:image"]').attr('content'), url);
-  const year = (title.match(/\b(19|20)\d{2}\b/) || [])[0];
-  return { meta: {
-    id: url, type: 'movie', name: movieTitle(title), poster: poster || undefined,
-    background: poster || undefined, description: description || undefined,
-    releaseInfo: year || undefined
-  }};
+
+function cleanText(value) {
+  return String(value || '').replace(/\s+/g, ' ').trim();
 }
 
-// Dean Edwards' P.A.C.K.E.R. decoder (base-62 token replacement).
-function unpackPacker(source) {
-  const re = /eval\(function\(p,a,c,k,e,[rd]\)\{[\s\S]*?\}\s*\(\s*(['"])([\s\S]*?)\1\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(['"])([\s\S]*?)\5\.split\(['"]\|['"]\)/;
-  const m = source.match(re);
-  if (!m) return source;
-  let payload;
-  try { payload = JSON.parse('"' + m[2].replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n') + '"'); }
-  catch (_) { payload = m[2]; }
-  const radix = Number(m[3]), count = Number(m[4]), words = m[6].split('|');
-  function encode(n) {
-    const chars = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
-    if (n < radix) return chars[n];
-    return encode(Math.floor(n / radix)) + chars[n % radix];
+function getAttr($, selectors, attr) {
+  for (const selector of selectors) {
+    const value = $(selector).first().attr(attr);
+    if (value) return cleanText(value);
   }
-  for (let i = count - 1; i >= 0; i--) {
-    if (words[i]) {
-      const token = encode(i);
-      payload = payload.replace(new RegExp('\\b' + token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'g'), words[i]);
-    }
-  }
-  return payload;
+  return '';
 }
-function decodeJs(html) {
-  let out = String(html || '');
-  for (let i = 0; i < 4; i++) {
-    const next = unpackPacker(out);
-    if (next === out) break;
-    out = next;
-  }
+
+async function getPage(url) {
+  const response = await fetch(url, {
+    headers: HEADERS,
+    redirect: 'follow',
+  });
+  if (!response.ok) throw new Error('DramaCafe HTTP ' + response.status);
+  return {
+    url: response.url || url,
+    html: await response.text(),
+  };
+}
+
+function getPageNumber(args) {
+  const token = args && args.pageToken;
+  const page = Number(token || (args && args.page) || 1);
+  return Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
+}
+
+function pageUrl(url, page) {
+  if (page <= 1) return url;
+  const parsed = new URL(url);
+  parsed.searchParams.set('page', String(page));
+  return parsed.href;
+}
+
+function titleKind(title) {
+  const t = String(title || '');
+  if (/^(فيلم|movie)\b/i.test(t)) return 'movie';
+  if (/^(مسلسل|انمي|برنامج|مسرحية|episode|series)\b/i.test(t)) return 'tv';
+  return 'movie';
+}
+
+function cardToMeta($, card, pageUrlValue) {
+  const link = $(card).find('a[href*="watch.php?vid="]').first();
+  const href = absolute(link.attr('href'), pageUrlValue);
+  if (!href) return null;
+
+  const title = cleanText(
+    link.attr('title') ||
+    link.find('img').attr('alt') ||
+    $(card).find('.caption h3 a').first().text() ||
+    link.text()
+  );
+  if (!title) return null;
+
+  const poster = absolute(
+    $(card).find('img[data-echo]').first().attr('data-echo') ||
+    $(card).find('img').first().attr('src'),
+    pageUrlValue
+  );
+  const duration = cleanText($(card).find('.pm-label-duration').first().text());
+  const idMatch = href.match(/[?&]vid=([^&]+)/i);
+
+  return {
+    id: idMatch ? 'dramacafe:' + idMatch[1] : href,
+    type: titleKind(title),
+    name: title,
+    poster: poster || undefined,
+    releaseInfo: (title.match(/\b(19|20)\d{2}\b/) || [])[0],
+    _duration: duration,
+  };
+}
+
+function extractCards(html, pageUrlValue) {
+  const $ = cheerio.load(html);
+  const found = [];
+  const seen = new Set();
+
+  $('li, .thumbnail, .pm-video-thumb').each((_, node) => {
+    const meta = cardToMeta($, node, pageUrlValue);
+    if (!meta || seen.has(meta.id)) return;
+    seen.add(meta.id);
+    found.push(meta);
+  });
+
+  return found;
+}
+
+function stripInternal(meta) {
+  const out = Object.assign({}, meta);
+  delete out._duration;
   return out;
 }
-function addStream(out, url, server, headers) {
-  if (!url || !/^https?:\/\//i.test(url) || !/\.(m3u8|mpd|mp4)(?:[?#]|$)/i.test(url)) return;
-  if (out.some(x => x.url === url)) return;
-  out.push({ name: server, title: server + ' · Auto', quality: 'Auto',
-    type: /\.m3u8(?:[?#]|$)/i.test(url) ? 'hls' : undefined, url, headers });
+
+function idToWatchUrl(id) {
+  const value = String(id || '');
+  if (/^https?:\/\//i.test(value)) return value;
+  const match = value.match(/(?:dramacafe:)?([a-z0-9_-]+)$/i);
+  return match ? BASE + '/watch.php?vid=' + encodeURIComponent(match[1]) : '';
 }
-async function extractFromEmbed(embedUrl, out, depth) {
-  if (depth > 4) return;
-  let html;
-  try { html = await getText(embedUrl, depth ? undefined : BASE + '/'); } catch (_) { return; }
+
+function extractVideoId(id) {
+  const match = String(id || '').match(/[?&]vid=([^&]+)/i) ||
+    String(id || '').match(/^dramacafe:(.+)$/i);
+  return match ? decodeURIComponent(match[1]) : '';
+}
+
+function metaFromWatch($, url) {
+  const name = getAttr($, ['h1[itemprop="name"]', '.pm-video-watch-heading h1', 'h1'], 'content') ||
+    cleanText($('h1[itemprop="name"]').first().text() || $('.pm-video-watch-heading h1').first().text() || $('h1').first().text());
+
+  const poster = absolute(
+    getAttr($, ['link[itemprop="thumbnailUrl"]', 'meta[property="og:image"]'], 'href') ||
+    getAttr($, ['meta[property="og:image"]'], 'content') ||
+    $('img[src*="/uploads/thumbs/"]').first().attr('src'),
+    url
+  );
+
+  const description = cleanText(
+    getAttr($, ['meta[itemprop="description"]', 'meta[name="description"]'], 'content') ||
+    $('.pm-video-info-contents').text()
+  );
+  const date = getAttr($, ['meta[itemprop="datePublished"]', 'meta[itemprop="uploadDate"]'], 'content');
+  const year = (name.match(/\b(19|20)\d{2}\b/) || [])[0] || (date.match(/\b(19|20)\d{2}\b/) || [])[0];
+
+  const genres = [];
+  $('.pm-video-info-contents a[href*="category.php?cat="]').each((_, a) => {
+    const genre = cleanText($(a).text());
+    if (genre && genres.indexOf(genre) < 0) genres.push(genre);
+  });
+
+  const runtime = getAttr($, ['meta[itemprop="duration"]'], 'content');
+  return {
+    id: url,
+    type: titleKind(name),
+    name: name || 'DramaCafe title',
+    poster: poster || undefined,
+    background: poster || undefined,
+    description: description || undefined,
+    releaseInfo: year,
+    runtime: runtime || undefined,
+    genres: genres.length ? genres : undefined,
+  };
+}
+
+// Conservative Dean Edwards P.A.C.K.E.R. unpacker.
+function unpackPacker(source) {
+  const re = /eval\s*\(\s*function\s*\(p,a,c,k,e,[rd]\)\s*\{[\s\S]*?\}\s*\(\s*(['"])([\s\S]*?)\1\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(['"])([\s\S]*?)\5\.split\(\s*(['"]) \|\7\s*\)/;
+  const m = source.match(re);
+  if (!m) return source;
+
+  const payload = m[2];
+  const radix = Number(m[3]);
+  const count = Number(m[4]);
+  const dictionary = m[6].split('|');
+  if (!radix || radix < 2 || radix > 62 || count > 5000) return source;
+
+  return payload.replace(/\b[0-9a-zA-Z]+\b/g, (word) => {
+    const n = parseInt(word, radix);
+    if (!Number.isFinite(n) || n >= count) return word;
+    return dictionary[n] || word;
+  });
+}
+
+function decodeJsEscapes(text) {
+  return String(text || '')
+    .replace(/\\u([0-9a-f]{4})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\x([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\\//g, '/')
+    .replace(/&amp;/g, '&');
+}
+
+function extractDirectSources(html, baseUrl) {
   const $ = cheerio.load(html);
-  const pageHeaders = { 'User-Agent': UA, Referer: embedUrl };
-  $('video source, source, video').each((_, el) => {
-    const u = $(el).attr('src') || $(el).attr('data-src');
-    addStream(out, absolute(u, embedUrl), new URL(embedUrl).hostname, pageHeaders);
+  const candidates = [];
+
+  $('video source[src], source[src], video[src]').each((_, node) => {
+    const src = $(node).attr('src');
+    if (src) candidates.push(src);
   });
-  const decoded = decodeJs(html);
-  const candidates = decoded.match(/https?:\\?\/\\?\/[^"'\\\s<>]+/g) || [];
-  for (const raw of candidates) {
-    const u = raw.replace(/\\\//g, '/').replace(/\\u0026/g, '&').replace(/&amp;/g, '&');
-    addStream(out, u, new URL(embedUrl).hostname, pageHeaders);
-  }
-  // Player configs often contain file: "..." or sources: [{file:"..."}].
-  const fileRe = /(?:file|src)\s*:\s*["'](https?:[^"']+)["']/gi;
-  let match;
-  while ((match = fileRe.exec(decoded))) {
-    addStream(out, match[1].replace(/\\\//g, '/').replace(/&amp;/g, '&'),
-      new URL(embedUrl).hostname, pageHeaders);
-  }
-  const frames = [];
-  $('iframe[src], iframe[data-src]').each((_, el) => {
-    const u = absolute($(el).attr('src') || $(el).attr('data-src'), embedUrl);
-    if (u && !frames.includes(u)) frames.push(u);
+
+  $('script').each((_, node) => {
+    const raw = $(node).html() || '';
+    const unpacked = decodeJsEscapes(unpackPacker(raw));
+    const patterns = [
+      /(?:file|src|source)\s*:\s*['"]([^'"]+\.(?:m3u8|mp4|mpd)(?:\?[^'"]*)?)['"]/gi,
+      /['"](?:file|src|source)['"]\s*[,=:]\s*['"]([^'"]+\.(?:m3u8|mp4|mpd)(?:\?[^'"]*)?)['"]/gi,
+      /https?:\\?\/\\?\/[^'"\\\s<>]+?\.(?:m3u8|mp4|mpd)(?:\?[^'"\\\s<>]*)?/gi,
+    ];
+
+    for (const pattern of patterns) {
+      let match;
+      while ((match = pattern.exec(unpacked)) !== null) {
+        candidates.push(match[1] || match[0]);
+      }
+    }
   });
-  for (const frame of frames) await extractFromEmbed(frame, out, depth + 1);
+
+  const unique = [];
+  const seen = new Set();
+
+  for (let candidate of candidates) {
+    candidate = decodeJsEscapes(String(candidate).replace(/&amp;/g, '&'));
+    candidate = absolute(candidate, baseUrl);
+
+    if (!candidate || !/^https?:\/\//i.test(candidate)) continue;
+    if (!/\.(?:m3u8|mp4|mpd)(?:$|[?#])/i.test(candidate)) continue;
+    if (seen.has(candidate)) continue;
+
+    seen.add(candidate);
+    unique.push(candidate);
+  }
+
+  return unique;
 }
+
+function streamType(url) {
+  if (/\.m3u8(?:$|[?#])/i.test(url)) return 'hls';
+  if (/\.mpd(?:$|[?#])/i.test(url)) return 'dash';
+  return 'mp4';
+}
+
+function extractServers($, pageUrlValue) {
+  const servers = [];
+
+  $('.WatchList li[data-embed-url]').each((_, node) => {
+    const url = absolute($(node).attr('data-embed-url'), pageUrlValue);
+    const name = cleanText($(node).find('strong').first().text()) ||
+      cleanText($(node).text()) || 'Server';
+
+    if (url && /^https?:\/\//i.test(url)) {
+      servers.push({ name, url });
+    }
+  });
+
+  return servers;
+}
+
+async function resolveServer(server, watchUrl) {
+  try {
+    const page = await getPage(server.url);
+    const sources = extractDirectSources(page.html, page.url);
+
+    return sources.map((url) => ({
+      name: server.name,
+      title: server.name,
+      url,
+      type: streamType(url),
+      headers: {
+        'User-Agent': UA,
+        'Referer': page.url,
+      },
+    }));
+  } catch (error) {
+    console.log('DramaCafe ' + server.name + ': ' + error.message);
+    return [];
+  }
+}
+
+function normalizeTitle(value) {
+  return cleanText(value).toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\b(the|a|an|movie|film|مترجم|كامل|hd)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function scoreTitle(candidate, query) {
+  const a = normalizeTitle(candidate);
+  const names = [query && query.title, query && query.originalTitle]
+    .concat((query && query.titles) || [])
+    .filter(Boolean)
+    .map(normalizeTitle);
+
+  let best = 0;
+
+  for (const b of names) {
+    if (!a || !b) continue;
+
+    if (a === b) best = Math.max(best, 100);
+    else if (a.indexOf(b) >= 0 || b.indexOf(a) >= 0) {
+      best = Math.max(best, 85);
+    } else {
+      const aw = a.split(' ');
+      const bw = b.split(' ');
+      const common = aw.filter((w) => w.length > 1 && bw.indexOf(w) >= 0).length;
+      const ratio = common / Math.max(aw.length, bw.length, 1);
+      best = Math.max(best, Math.round(ratio * 75));
+    }
+  }
+
+  const year = Number(query && query.year);
+  const itemYear = Number((String(candidate).match(/\b(19|20)\d{2}\b/) || [])[0]);
+
+  if (year && itemYear) {
+    best += Math.max(0, 15 - Math.abs(year - itemYear) * 10);
+  }
+
+  return best;
+}
+
+async function findMovie(query) {
+  const names = [query && query.title, query && query.originalTitle]
+    .concat((query && query.titles) || [])
+    .filter(Boolean);
+
+  const uniqueNames = Array.from(new Set(names.map(cleanText))).slice(0, 4);
+  const found = new Map();
+
+  for (const name of uniqueNames) {
+    const url = BASE + '/search.php?keywords=' + encodeURIComponent(name);
+
+    try {
+      const page = await getPage(url);
+
+      for (const item of extractCards(page.html, page.url)) {
+        if (item.type !== 'movie') continue;
+
+        const score = scoreTitle(item.name, query || {});
+        const old = found.get(item.id);
+
+        if (!old || score > old.score) {
+          found.set(item.id, { item, score });
+        }
+      }
+    } catch (error) {
+      console.log('DramaCafe search: ' + error.message);
+    }
+  }
+
+  return Array.from(found.values())
+    .filter((entry) => entry.score >= 55)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 3)
+    .map((entry) => entry.item);
+}
+
 async function getStreams(id, mediaType, season, episode, query) {
   if (mediaType !== 'movie') return [];
-  const q = query || {};
-  let movieUrl = q.ownId ? absolute(q.ownId, BASE) : '';
-  if (!movieUrl || !/watch\.php\?vid=/i.test(movieUrl)) {
-    const terms = (q.titles || [q.title, q.originalTitle]).filter(Boolean);
-    if (!terms.length) return [];
-    const results = await getCatalog({ catalogId: 'search', search: terms[0] });
-    const wanted = { title: q.title || q.originalTitle, year: q.year };
-    const matches = rankMatches(results.metas || [], wanted, x => x.name);
-    const hit = matches && matches[0];
-    movieUrl = hit ? hit.id : '';
+
+  const ownId = query && query.ownId;
+  let watchUrl = ownId ? idToWatchUrl(ownId) : idToWatchUrl(id);
+
+  if (!ownId && query && (
+    query.title ||
+    query.originalTitle ||
+    (query.titles || []).length
+  )) {
+    const matches = await findMovie(query);
+    if (!matches.length) return [];
+    watchUrl = idToWatchUrl(matches[0].id);
   }
-  if (!movieUrl) return [];
-  let html;
-  try { html = await getText(movieUrl); } catch (_) { return []; }
-  const $ = cheerio.load(html);
-  const embeds = [];
-  $('iframe[src], iframe[data-src]').each((_, el) => {
-    const u = absolute($(el).attr('src') || $(el).attr('data-src'), movieUrl);
-    if (u && !embeds.includes(u)) embeds.push(u);
-  });
-  // Some pages print the embed iframe as escaped HTML in the body.
-  const raw = html.match(/https?:\/\/[^"'<>\\\s]+(?:embed\.php|embed-[^"'<>\\\s]+\.html)[^"'<>\\\s]*/gi) || [];
-  for (const u of raw) { const a = absolute(u, movieUrl); if (a && !embeds.includes(a)) embeds.push(a); }
-  const streams = [];
-  for (const embed of embeds) await extractFromEmbed(embed, streams, 0);
-  return streams.slice(0, 10);
+
+  if (!watchUrl) return [];
+
+  try {
+    const page = await getPage(watchUrl);
+    const $ = cheerio.load(page.html);
+    const servers = extractServers($, page.url);
+
+    if (!servers.length) return [];
+
+    const groups = await Promise.all(
+      servers.map((server) => resolveServer(server, page.url))
+    );
+
+    const streams = [].concat(...groups);
+    const seen = new Set();
+
+    return streams.filter((stream) => {
+      if (seen.has(stream.url)) return false;
+      seen.add(stream.url);
+      return true;
+    });
+  } catch (error) {
+    console.log('DramaCafe getStreams: ' + error.message);
+    return [];
+  }
 }
-module.exports = { getStreams, getCatalog, getMeta };
+
+async function getCatalog(args) {
+  const catalogId = String(
+    (args && args.catalogId) ||
+    (args && args.id) ||
+    'latest'
+  );
+
+  const pageNumber = getPageNumber(args || {});
+  const search = cleanText((args && (args.search || args.query)) || '');
+
+  let url;
+
+  if (catalogId === 'search') {
+    if (!search) return { metas: [] };
+    url = BASE + '/search.php?keywords=' + encodeURIComponent(search);
+  } else if (catalogId === 'movies') {
+    url = BASE + '/newvideos.php';
+  } else if (catalogId === 'popular') {
+    url = BASE + '/topvideos.php';
+  } else if (catalogId.indexOf('category:') === 0) {
+    url = BASE + '/category.php?cat=' + encodeURIComponent(catalogId.slice(9));
+  } else {
+    url = BASE + '/';
+  }
+
+  try {
+    const page = await getPage(pageUrl(url, pageNumber));
+
+    const items = extractCards(page.html, page.url)
+      .filter((item) => item.type === 'movie')
+      .map(stripInternal);
+
+    const nextPageToken = items.length >= 10
+      ? String(pageNumber + 1)
+      : null;
+
+    return {
+      metas: items.slice(0, PAGE_SIZE),
+      nextPageToken,
+    };
+  } catch (error) {
+    console.log('DramaCafe getCatalog: ' + error.message);
+    return { metas: [] };
+  }
+}
+
+async function getMeta(args) {
+  const watchUrl = idToWatchUrl(args && args.id);
+  if (!watchUrl) return { meta: null };
+
+  try {
+    const page = await getPage(watchUrl);
+    const $ = cheerio.load(page.html);
+    const meta = metaFromWatch($, page.url);
+
+    const id = extractVideoId(page.url) || extractVideoId(args.id);
+    meta.id = id ? 'dramacafe:' + id : args.id;
+    meta.type = 'movie';
+
+    return { meta };
+  } catch (error) {
+    console.log('DramaCafe getMeta: ' + error.message);
+    return { meta: null };
+  }
+}
+
+module.exports = {
+  getStreams,
+  getCatalog,
+  getMeta,
+};
