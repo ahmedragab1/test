@@ -111,6 +111,7 @@ async function getMeta(args) {
 // The watch page lists every server as <li data-embed-url="..."><strong>Name</strong></li>.
 // Each host gets its own extractor; unknown hosts fall back to the generic one.
 // ---------------------------------------------------------------------------
+const TOTAL_MS = 20000;
 // DEBUG adds fake "DEBUG" entries to the sources list that report what each step did.
 // Set it to false once everything works.
 const DEBUG = true;
@@ -323,6 +324,21 @@ function pickMatch(metas, wanted) {
   return scored.length ? scored[0].m : null;
 }
 
+
+// The site can be slow to answer. Send the same request again after 3.5s and 7s and take
+// whichever answers first (the app cuts any single request off at 12s).
+function getTextHedged(url, referer) {
+  return new Promise((resolve, reject) => {
+    let done = false, fails = 0, lastErr;
+    const attempt = () => getText(url, referer).then(
+      t => { if (!done) { done = true; resolve(t); } },
+      e => { lastErr = e; fails++; if (fails === 3 && !done) reject(lastErr); });
+    attempt();
+    setTimeout(() => { if (!done) attempt(); }, 3500);
+    setTimeout(() => { if (!done) attempt(); }, 7000);
+  });
+}
+
 async function findStreams(id, mediaType, q, note) {
   if (mediaType !== 'movie') { note('skipped: mediaType=' + mediaType); return []; }
   // A watch-page link as the id also works (handy for testing in any scraper tester).
@@ -340,17 +356,27 @@ async function findStreams(id, mediaType, q, note) {
   }
   if (!movieUrl) { note('no movie page found (ownId=' + q.ownId + ', title=' + q.title + ')'); return []; }
   note('movie page: ' + movieUrl);
-  let html;
-  try { html = await getText(movieUrl); } catch (e) { note('page fetch failed: ' + e.message); return []; }
-  const embeds = collectEmbeds(html, movieUrl);
-  note('page ' + html.length + ' chars, servers: ' + embeds.map(e => e.label).join(', '));
+  const t0 = Date.now();
+  const vid = (movieUrl.match(/[?&]vid=([^&#]+)/) || [])[1];
+  // Start the lightweight player page right away as a fallback in case the watch page is slow.
+  const fallbackOut = [];
+  const fallback = vid
+    ? extractServer({ url: BASE + '/embed.php?vid=' + vid, label: 'Drama Cafe' }, fallbackOut, note)
+    : Promise.resolve();
+  let embeds = [];
+  try {
+    const html = await getTextHedged(movieUrl);
+    embeds = collectEmbeds(html, movieUrl);
+    note('page ' + html.length + ' chars in ' + (Date.now() - t0) + 'ms, servers: ' + embeds.map(e => e.label).join(', '));
+  } catch (e) { note('page fetch failed: ' + e.message + ' (using fallback)'); }
   // Ask every server at once; keep the site's own order so the list (and watch parties) stay steady.
   const perServer = embeds.map(() => []);
-  const work = Promise.all(embeds.map((e, i) => extractServer(e, perServer[i], note)));
-  // Don't let one slow server hold back the rest: return what is ready after the deadline.
-  await Promise.race([work, new Promise(res => setTimeout(res, DEADLINE_MS))]);
+  const work = Promise.all([fallback].concat(embeds.map((e, i) => extractServer(e, perServer[i], note))));
+  // Don't let one slow server hold back the rest: return what is ready at the deadline.
+  await Promise.race([work, new Promise(res => setTimeout(res, Math.max(3000, TOTAL_MS - (Date.now() - t0))))]);
   const streams = [];
   perServer.forEach(list => list.slice(0, 3).forEach(st => streams.push(st)));
+  fallbackOut.forEach(st => { if (!streams.some(x => x.url === st.url)) streams.push(st); });
   return streams;
 }
 async function getStreams(id, mediaType, season, episode, query) {
