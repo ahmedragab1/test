@@ -111,6 +111,7 @@ async function getMeta(args) {
 // The watch page lists every server as <li data-embed-url="..."><strong>Name</strong></li>.
 // Each host gets its own extractor; unknown hosts fall back to the generic one.
 // ---------------------------------------------------------------------------
+const DEADLINE_MS = 8000;
 const MEDIA_RE = /\.(m3u8|mpd|mp4|webm|mkv)(?:[?#]|$)/i;
 
 function unescapeUrl(u) {
@@ -193,7 +194,7 @@ function scanPage(html, embedUrl, server, out) {
 async function extractGeneric(embedUrl, server, out, depth) {
   const html = await fetchEmbed(embedUrl, depth ? undefined : BASE + '/');
   scanPage(html, embedUrl, server, out);
-  if (out.length || (depth || 0) >= 2) return;
+  if (out.length || (depth || 0) >= 4) return;
   const $ = cheerio.load(html);
   const frames = [];
   $('iframe[src], iframe[data-src]').each((_, el) => {
@@ -271,7 +272,7 @@ async function extractServer(embed, out) {
   const hit = EXTRACTORS.find(e => e[0].test(host));
   try {
     await withTimeout(hit ? hit[1](embed.url, embed.label, out)
-      : extractGeneric(embed.url, embed.label, out, 0), 15000);
+      : extractGeneric(embed.url, embed.label, out, 0), 7000);
   } catch (_) { /* a dead server must not break the others */ }
 }
 
@@ -292,6 +293,9 @@ function collectEmbeds(html, pageUrl) {
     const u = $(el).attr('src') || $(el).attr('data-src');
     if (u && !/ddramacafe-tv\.icu\/embed\.php/.test(u)) push(u, hostOf(absolute(u, pageUrl)));
   });
+  // 3) Some pages print the embed link as escaped text in the body.
+  const raw = html.match(/https?:\/\/[^"'<>\\\s]+(?:embed\.php|embed-[^"'<>\\\s]+\.html)[^"'<>\\\s]*/gi) || [];
+  raw.forEach(u => { if (!/ddramacafe-tv\.icu\/embed\.php/.test(u)) push(u, hostOf(u)); });
   return embeds;
 }
 
@@ -332,7 +336,9 @@ async function getStreams(id, mediaType, season, episode, query) {
   const embeds = collectEmbeds(html, movieUrl);
   // Ask every server at once; keep the site's own order so the list (and watch parties) stay steady.
   const perServer = embeds.map(() => []);
-  await Promise.all(embeds.map((e, i) => extractServer(e, perServer[i])));
+  const work = Promise.all(embeds.map((e, i) => extractServer(e, perServer[i])));
+  // Don't let one slow server hold back the rest: return what is ready after the deadline.
+  await Promise.race([work, new Promise(res => setTimeout(res, DEADLINE_MS))]);
   const streams = [];
   perServer.forEach(list => list.slice(0, 3).forEach(s => streams.push(s)));
   return streams;
